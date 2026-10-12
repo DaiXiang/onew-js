@@ -197,7 +197,11 @@ function search() {
     HTTPClient.create()
         .request(request)
         .onCompletion(function(resp) {
-            if (resp.error != null || resp.data === "") {
+            if (resp.error != null) {
+                $callback.onError(JSError.create(resp.error.code, resp.error.message));
+                return;
+            }
+            if (resp.data === "") {
                 $callback.onNext(null);
                 $callback.onCompletion();
                 return;

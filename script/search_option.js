@@ -264,9 +264,9 @@ function requestOptionChain(candidate, exactOptionSymbol, dateFilterValue, resul
     requestOptionChainByAssetClass(underlying, assetClasses, 0, dateFilter, limit, exactOptionSymbol, result, completion);
 }
 
-function requestOptionChainByAssetClass(underlying, assetClasses, index, dateFilter, limit, exactOptionSymbol, result, completion) {
+function requestOptionChainByAssetClass(underlying, assetClasses, index, dateFilter, limit, exactOptionSymbol, result, completion, previousError) {
     if (index >= assetClasses.length) {
-        completion();
+        completion(previousError);
         return;
     }
 
@@ -276,13 +276,17 @@ function requestOptionChainByAssetClass(underlying, assetClasses, index, dateFil
     HTTPClient.create()
         .request(makeNasdaqRequest(url))
         .onCompletion(function(resp) {
+            let error = resp.error == null ? previousError : resp.error;
             if (resp.error == null && resp.data !== "") {
                 handleOptionChain(underlying, resp.data, exactOptionSymbol, result);
             }
-            if (result.length > beforeCount || index >= assetClasses.length - 1) {
+            // A fallback with matches recovers the earlier request failure.
+            if (result.length > beforeCount) {
                 completion();
+            } else if (index >= assetClasses.length - 1) {
+                completion(error);
             } else {
-                requestOptionChainByAssetClass(underlying, assetClasses, index + 1, dateFilter, limit, exactOptionSymbol, result, completion);
+                requestOptionChainByAssetClass(underlying, assetClasses, index + 1, dateFilter, limit, exactOptionSymbol, result, completion, error);
             }
         });
 }
@@ -361,9 +365,20 @@ function search() {
 
         let result = [];
         let pending = candidates.length;
-        function finishOne() {
+        let failure = null;
+        function finishOne(error) {
+            if (error != null) {
+                failure = error;
+            }
             pending--;
             if (pending === 0) {
+                if (failure != null) {
+                    if (result.length > 0) {
+                        $callback.onNext(result);
+                    }
+                    $callback.onError(JSError.create(failure.code, failure.message));
+                    return;
+                }
                 $callback.onNext(result.length === 0 ? null : result);
                 $callback.onCompletion();
             }
