@@ -1,7 +1,259 @@
+const NODE_TYPE = {
+    NAME: 1,
+    AMOUNT: 2
+};
+
+const ASSET_SOURCE = {
+    FUND: 1,
+    STOCK: 2,
+    CRYPTO: 3
+};
+
+/**
+ * 新版截图适配规则表（后续新适配按此结构追加，按 fund / stock / crypto 分类组织）
+ * 每条规则包含:
+ * - id: 唯一标识
+ * - category: "fund" | "stock" | "crypto"
+ * - source: ASSET_SOURCE.*
+ * - match(allText, nodeList): 判断是否命中该平台布局
+ * - parse(nodeList, allText, source): 标记并返回 nodeList
+ */
+const SCREENSHOT_RULES = [
+    // ==================== Fund (基金) ====================
+    {
+        id: "jd_finance_fund",
+        category: "fund",
+        source: ASSET_SOURCE.FUND,
+        match: function(allText, nodeList) {
+            return /基金名称/.test(allText) && /金额\s*[\/／]\s*今日收益/.test(allText);
+        },
+        parse: function(nodeList, allText, source) {
+            return parseHeaderBoundColumns(nodeList, {
+                nameHeaderPattern: /基金名称/,
+                amountHeaderPattern: /金额\s*[\/／]\s*今日收益/,
+                rightHeaderPattern: /持仓收益|持有收益|收益率|盈亏/,
+                amountStatusPattern: /更新/,
+                source: source,
+                allowMultiLineName: true
+            });
+        }
+    }
+
+    // ==================== Stock (股票) ====================
+
+    // ==================== Crypto (加密货币) ====================
+];
+
+function matchScreenshotRule(allText, nodeList) {
+    return SCREENSHOT_RULES.find(function(rule) {
+        return rule.match(allText, nodeList);
+    });
+}
+
 function handleTextNode() {
     var nodeList = $argument.get("node");
     let allText = $argument.get("allText");
     
+    const matchedRule = matchScreenshotRule(allText, nodeList);
+    if (matchedRule != undefined) {
+        nodeList = matchedRule.parse(nodeList, allText, matchedRule.source);
+        for (const item of nodeList) {
+            if (item.type == NODE_TYPE.NAME) {
+                item.text = normalizeRuleName(item.text);
+            }
+        }
+    } else {
+        nodeList = handleLegacyTextNode(nodeList, allText);
+    }
+    
+    for (const item of nodeList) {
+        if (item.type == NODE_TYPE.NAME) {
+            item.text = fixNameIfNeed(item.text);
+        }
+    }
+    
+    $callback.onNext(nodeList);
+    $callback.onCompletion();
+}
+
+function parseHeaderBoundColumns(list, options) {
+    let anchors = findHeaderAnchors(list, options.nameHeaderPattern, options.amountHeaderPattern);
+    if (anchors == undefined) return list;
+
+    let nameAnchor = anchors.nameAnchor;
+    let amountAnchor = anchors.amountAnchor;
+
+    let sameRowRightNodes = list.filter(function(node) {
+        return node !== amountAnchor &&
+            isSameRow(amountAnchor.rect, node.rect) &&
+            node.rect.x >= amountAnchor.rect.x + amountAnchor.rect.width * 0.5;
+    });
+
+    let rightAnchor = options.rightHeaderPattern
+        ? sameRowRightNodes.find(function(node) { return options.rightHeaderPattern.test(node.text); })
+        : undefined;
+    let statusAnchor = options.amountStatusPattern
+        ? sameRowRightNodes.find(function(node) { return options.amountStatusPattern.test(node.text); })
+        : undefined;
+
+    let amountLeft = amountAnchor.rect.x;
+    let amountRight;
+    if (rightAnchor != undefined) {
+        amountRight = rightAnchor.rect.x;
+    } else if (statusAnchor != undefined) {
+        amountRight = statusAnchor.rect.x + statusAnchor.rect.width + amountAnchor.rect.height;
+    }
+
+    var amountEntries = [];
+    for (const item of list) {
+        if (!isUnder(amountAnchor.rect, item.rect)) continue;
+        if (!isInAmountColumn(item.rect, amountAnchor.rect, nameAnchor.rect, amountLeft, amountRight)) continue;
+        let normalizedAmount = parseAmountText(item.text);
+        if (normalizedAmount == null) continue;
+        amountEntries.push({ node: item, normalizedAmount: normalizedAmount });
+    }
+
+    amountEntries.sort(function(a, b) {
+        return a.node.rect.y - b.node.rect.y;
+    });
+
+    // 过滤紧贴在金额下方的次行数字（例如当日收益为 0.00 无正负号的情况）
+    var lastEntry;
+    amountEntries = amountEntries.filter(function(entry) {
+        if (lastEntry != undefined) {
+            let space = entry.node.rect.y - lastEntry.node.rect.y - lastEntry.node.rect.height;
+            let minSpacing = Math.max(lastEntry.node.rect.height * 1.1, 8);
+            if (space < minSpacing) {
+                return false;
+            }
+        }
+        lastEntry = entry;
+        return true;
+    });
+
+    var nameItems = list.filter(function(item) {
+        return isSameColumnAndUnder(nameAnchor.rect, item.rect);
+    });
+    nameItems.sort(function(a, b) {
+        return a.rect.y - b.rect.y;
+    });
+
+    for (var i = 0; i < amountEntries.length; i++) {
+        let entry = amountEntries[i];
+        let anchor = entry.node;
+        let nextAnchor = (i + 1 < amountEntries.length) ? amountEntries[i + 1].node : undefined;
+
+        let firstIdx = nameItems.findIndex(function(item) {
+            return item.type == 0 &&
+                !isExcludedName(item.text, options.excludedNamePattern) &&
+                isSameRowAndBefore(anchor.rect, item.rect);
+        });
+        if (firstIdx < 0) continue;
+
+        var matchedNames = [nameItems[firstIdx]];
+        var prevLine = nameItems[firstIdx];
+
+        if (options.allowMultiLineName) {
+            for (var j = firstIdx + 1; j < nameItems.length; j++) {
+                let candidate = nameItems[j];
+                if (candidate.type != 0) break;
+                if (nextAnchor != undefined && candidate.rect.y + candidate.rect.height * 0.5 >= nextAnchor.rect.y) {
+                    break;
+                }
+                if (candidate.rect.x + candidate.rect.width > anchor.rect.x) continue;
+
+                let gap = candidate.rect.y - prevLine.rect.y - prevLine.rect.height;
+                let maxGap = Math.max(prevLine.rect.height, anchor.rect.height) * 0.6;
+                if (gap > maxGap) break;
+
+                if (!isExcludedName(candidate.text, options.excludedNamePattern)) {
+                    matchedNames.push(candidate);
+                    prevLine = candidate;
+                }
+            }
+        }
+
+        var preItem = matchedNames[0];
+        preItem.isHead = true;
+        preItem.source = options.source;
+        preItem.type = NODE_TYPE.NAME;
+        for (var k = 1; k < matchedNames.length; k++) {
+            matchedNames[k].type = NODE_TYPE.NAME;
+            preItem.next = matchedNames[k];
+            preItem = matchedNames[k];
+        }
+        anchor.text = entry.normalizedAmount;
+        anchor.type = NODE_TYPE.AMOUNT;
+        preItem.next = anchor;
+    }
+
+    return list;
+}
+
+function findHeaderAnchors(list, nameHeaderPattern, amountHeaderPattern) {
+    let amountCandidates = list.filter(function(node) { return amountHeaderPattern.test(node.text); });
+    let nameCandidates = list.filter(function(node) { return nameHeaderPattern.test(node.text); });
+    if (amountCandidates.length === 0 || nameCandidates.length === 0) {
+        return undefined;
+    }
+
+    for (const amountAnchor of amountCandidates) {
+        let matchedName = nameCandidates.find(function(nameAnchor) {
+            return nameAnchor !== amountAnchor &&
+                nameAnchor.rect.x < amountAnchor.rect.x &&
+                isSameRow(nameAnchor.rect, amountAnchor.rect);
+        });
+        if (matchedName != undefined) {
+            return { nameAnchor: matchedName, amountAnchor: amountAnchor };
+        }
+    }
+
+    return { nameAnchor: nameCandidates[0], amountAnchor: amountCandidates[0] };
+}
+
+function isInAmountColumn(rect, amountAnchorRect, nameAnchorRect, amountLeft, amountRight) {
+    if (amountRight == undefined) {
+        return isSameColumn(amountAnchorRect, rect);
+    }
+    let rightEdge = rect.x + rect.width;
+    return rightEdge > amountLeft &&
+        rect.x > nameAnchorRect.x + nameAnchorRect.width &&
+        rightEdge <= amountRight;
+}
+
+function isExcludedName(text, excludedPattern) {
+    return excludedPattern != undefined && excludedPattern.test(text);
+}
+
+function normalizeRuleName(name) {
+    if (name == undefined) return "";
+    return String(name)
+        .replace(/（/g, "(")
+        .replace(/）/g, ")");
+}
+
+function parseAmountText(text) {
+    if (text == undefined) return null;
+    var str = String(text).trim();
+    if (str.length === 0 || str.includes("+") || str.includes("-") || str.includes("%")) {
+        return null;
+    }
+    str = str.replace(/,/g, "");
+    // 有些 "," 会被识别成 "."，处理成仅保留最后一个 "."
+    var pointCount = 0;
+    str = str.split("").reverse().filter(function(char) {
+        if (char === ".") {
+            pointCount += 1;
+        }
+        if (char === "." && pointCount > 1) {
+            return false;
+        }
+        return true;
+    }).reverse().join("");
+    return isDouble(str) ? str : null;
+}
+
+function handleLegacyTextNode(nodeList, allText) {
     if (/名称.+金额\/昨日收益/.test(allText)) { // 支付宝基金持仓列表
         nodeList = handleByNameAndAmount(nodeList, /金额\/昨日收益/, /名称/, false, true, 1);
     } else if (/(名称代码|代码名称).+市值 ?[\/|] ?数量|市值 ?[\/|] ?数量.+(名称代码|代码名称)/.test(allText)) { // 港美股券商持仓列表
@@ -23,15 +275,7 @@ function handleTextNode() {
     } else if (/资金账户.+HyperCard.+全部资产/.test(allText)) { // HyperPay 钱包
         nodeList = handleByCurrency(nodeList, /^全部资产$/, 3);
     }
-    
-    for (const item of nodeList) {
-        if (item.type == 1) {
-            item.text = fixNameIfNeed(item.text);
-        }
-    }
-    
-    $callback.onNext(nodeList);
-    $callback.onCompletion();
+    return nodeList;
 }
 
 function handleByCurrency(list, keyOfCurrency, source) {
