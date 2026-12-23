@@ -57,6 +57,19 @@ function looksLikeISIN(text) {
     return /^[A-Z]{2}[A-Z0-9]{9}\d$/.test(normalized);
 }
 
+function extractISIN(text) {
+    let normalized = normalizeText(text).toUpperCase();
+    if (looksLikeISIN(normalized)) {
+        return normalized;
+    }
+    let match = normalized.match(/(?:^|[^A-Z0-9])([A-Z]{2}[A-Z0-9]{9}\d)(?=$|[^A-Z0-9])/);
+    return match != null && match[1] != null ? match[1] : null;
+}
+
+function containsCJK(text) {
+    return /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(text);
+}
+
 function extractCurrency(text) {
     let matches = normalizeText(text).toUpperCase().match(/\b[A-Z]{3}\b/g);
     if (matches == null || matches.length === 0) {
@@ -97,14 +110,21 @@ function parseSummaryPage(html) {
         return [];
     }
 
-    let titleMatch = cleaned.match(/<span style="font-weight:\s*bold;">([\s\S]*?)<\/span>\s*&nbsp;&nbsp;([\s\S]*?)&nbsp;&nbsp;<\/td>/i);
+    let titleMatch = cleaned.match(/<span style="font-weight:\s*bold;">([\s\S]*?)<\/span>(?:&nbsp;|\s)+([\s\S]*?)(?:&nbsp;|\s)*<\/td>/i);
+    let pageTitleMatch = cleaned.match(/<title>[^<]*\|\s*([A-Z]{2}[A-Z0-9]{9}\d)\s*\|\s*([^<]+)<\/title>/i);
     let isin = titleMatch != null ? normalizeText(titleMatch[1]).toUpperCase() : null;
+    if (!looksLikeISIN(isin) && pageTitleMatch != null) {
+        isin = normalizeText(pageTitleMatch[1]).toUpperCase();
+    }
     if (!looksLikeISIN(isin)) {
         let fallbackISINMatch = cleaned.match(/\b[A-Z]{2}[A-Z0-9]{9}\d\b/);
         isin = fallbackISINMatch == null ? null : `${fallbackISINMatch[0]}`.toUpperCase();
     }
 
     let name = titleMatch != null ? stripHtmlTags(titleMatch[2]) : "";
+    if (name === "" && pageTitleMatch != null) {
+        name = stripHtmlTags(pageTitleMatch[2]);
+    }
     let priceMatch = cleaned.match(/<span class="surligneorange">([\s\S]*?)<\/span>/i);
     let currency = priceMatch == null ? null : extractCurrency(priceMatch[1]);
     let stock = createStock(isin, instrumentMatch[1], name, currency);
@@ -182,11 +202,19 @@ function search() {
         return;
     }
 
-    let isISIN = looksLikeISIN(keyword);
+    let embeddedISIN = extractISIN(keyword);
+    if (embeddedISIN == null && containsCJK(keyword)) {
+        $callback.onNext(null);
+        $callback.onCompletion();
+        return;
+    }
+
+    let searchKeyword = embeddedISIN != null ? embeddedISIN : keyword;
+    let isISIN = embeddedISIN != null;
     let request = HTTPRequest.createWithBaseUrl("https://www.fundsquare.net/search-results")
         .params({
             "ajaxContentView": "renderContent",
-            "search": keyword,
+            "search": searchKeyword,
             "isISIN": isISIN ? "O" : "N",
             "lang": "EN",
             "fastSearch": "O"

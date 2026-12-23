@@ -21,6 +21,10 @@ function stripHtmlTags(text) {
     return `${text}`.replace(/<[^>]*>/g, "").replace(/&nbsp;/g, " ").trim();
 }
 
+function containsCJK(text) {
+    return /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(text);
+}
+
 function normalizeKeyword(keyword) {
     return stripHtmlTags(keyword).toUpperCase().replace(/[^A-Z0-9]/g, "");
 }
@@ -124,7 +128,8 @@ function handleResult(data, keyword) {
 
 function search() {
     let keyword = $argument.get("keyword");
-    if (normalizeKeyword(keyword) === "") {
+    let rawKeyword = stripHtmlTags(keyword);
+    if (containsCJK(rawKeyword) || normalizeKeyword(rawKeyword) === "") {
         $callback.onNext(null);
         $callback.onCompletion();
         return;
