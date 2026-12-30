@@ -52,6 +52,22 @@ function inferCnStockCurrency(symbol2, symbol) {
     return null;
 }
 
+function resolveClosedFundMarket(symbol) {
+    if (symbol == null) {
+        return "OF";
+    }
+
+    let code = `${symbol}`.trim();
+    // 公募基础设施 REITs 均为场内上市封闭基金：沪市 508xxx (.SH)，深市 180xxx (.SZ)
+    if (/^508\d{3}$/.test(code)) {
+        return "SH";
+    }
+    if (/^180\d{3}$/.test(code)) {
+        return "SZ";
+    }
+    return "OF";
+}
+
 function setCurrencyIfNeed(stock, currency) {
     if ($app.apiLevel >= 5 && currency != null) {
         stock.currency = currency;
@@ -94,39 +110,53 @@ function handleResult(result) {
     var list = result.split(";");
     for (var index = 0; index < list.length; index++) {
         let item = list[index];
-        let itemData = item.split(",");
-        let type = itemData[1];
-        let symbol = itemData[2];
-        let symbol2 = itemData[3];
-        let name = itemData[4];
-        if (cachedStock[`${symbol2}_${name}`] == "1") { // 已处理
+        if (!item) {
             continue;
         }
-        cachedStock[`${symbol2}_${name}`] = "1"
+        let itemData = item.split(",");
+        if (itemData.length < 5) {
+            continue;
+        }
+        let type = itemData[1];
+        let symbol = itemData[2];
+        let symbol2 = itemData[3] || "";
+        let name = itemData[4];
+        if (!symbol) {
+            continue;
+        }
+
+        let stock = null;
         if (type == 41) { // 美股
-            let stock = Stock.create(`${symbol.toUpperCase()}.US`, name);
+            stock = Stock.create(`${symbol.toUpperCase()}.US`, name);
             setCurrencyIfNeed(stock, "USD");
-            stocks.push(stock);
         } else if (type == 31) { // 港股
-            let stock = Stock.create(`${symbol}.HK`, name);
+            stock = Stock.create(`${symbol}.HK`, name);
             setCurrencyIfNeed(stock, inferHkCurrency(symbol, name));
-            stocks.push(stock);
         } else if (symbol2.startsWith("sh") || symbol2.startsWith("sz") || symbol2.startsWith("of")) { // 上证/深证/场外基金
-            let stock = Stock.create(`${symbol}.${symbol2.slice(0, 2).toUpperCase()}`, name);
+            stock = Stock.create(`${symbol}.${symbol2.slice(0, 2).toUpperCase()}`, name);
             setCurrencyIfNeed(stock, inferCnStockCurrency(symbol2, symbol));
-            stocks.push(stock);
         } else if (type == 26) { // 封闭基金
-            let stock = Stock.create(`${symbol}.OF`, name);
-            stocks.push(stock);
+            let market = resolveClosedFundMarket(symbol);
+            let fullSymbol = market === "OF" ? `${symbol}.OF` : `${symbol}.${market}`;
+            stock = Stock.create(fullSymbol, name);
+            if (market === "SH" || market === "SZ") {
+                setCurrencyIfNeed(stock, "CNY");
+            }
         } else if (type == 71) { // 外汇
-            let stock = Stock.create(`${symbol.toUpperCase()}.FX`, name);
+            stock = Stock.create(`${symbol.toUpperCase()}.FX`, name);
             setCurrencyIfNeed(stock, getFxQuoteCurrency(symbol));
-            stocks.push(stock);
         } else if (type == 86) { // CFD差价合约
-            let stock = Stock.create(`${symbol.toUpperCase()}.CFD`, name);
-            stocks.push(stock);
+            stock = Stock.create(`${symbol.toUpperCase()}.CFD`, name);
         } else if (type == 87) { // 期货
-            let stock = Stock.create(`${symbol.toUpperCase()}.FUT`, name);
+            stock = Stock.create(`${symbol.toUpperCase()}.FUT`, name);
+        }
+
+        if (stock != null) {
+            let dedupKey = `${stock.symbol}`.toUpperCase();
+            if (cachedStock[dedupKey] == "1") { // 已处理
+                continue;
+            }
+            cachedStock[dedupKey] = "1";
             stocks.push(stock);
         }
     }
